@@ -1,4 +1,4 @@
-const { source, repairMessage } = require('./repair-policy.cjs')
+const { source, repairMessage, repairHistory, maxAttempts } = require('./repair-policy.cjs')
 const { annotate } = require('./publish-ci-report.cjs')
 const { readFileSync, existsSync } = require('node:fs')
 
@@ -36,7 +36,7 @@ async function apply({ github, context, core }, result, repo) {
     pr.head.ref === pr.base.ref
   )
     throw Error('Mismatched PR')
-  if (result.state !== 'verified') return annotate({ github, context, result })
+  if (result.state !== 'ready') return annotate({ github, context, result })
   if (!Array.isArray(result.changes)) throw Error('Missing repair changes')
   result.lines = repo.validate(result.changes).lines
   const token = process.env.HEAL_TOKEN
@@ -75,5 +75,10 @@ module.exports = async function publish(args) {
   }
   const healing = require('../agents/healing.json')
   if (healing?.enabled !== true) return
+  if (result.state === 'ready') {
+    const completed = repairHistory('source', pr.head.sha).length
+    if (result.attempt !== completed + 1 || completed >= maxAttempts(healing))
+      throw Error('Invalid repair attempt')
+  }
   return apply(args, result, source('source', pr.base.sha, pr.head.sha))
 }

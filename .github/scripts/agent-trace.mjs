@@ -36,7 +36,7 @@ export function createTrace(logging, metrics) {
   const detailed = logging.level !== 'summary'
   const log = (event, fields = {}, always = false) => {
     if (!detailed && !always) return
-    const entry = { at: new Date().toISOString(), attempt: metrics.attempts, event, ...fields }
+    const entry = { at: new Date().toISOString(), attempt: metrics.attempt, event, ...fields }
     events.push(entry)
     console.log('[healing]', JSON.stringify(entry))
   }

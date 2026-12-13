@@ -20,19 +20,30 @@ Additionally we defined a folder structure. GitHub Workflows already have a pref
 The [healing configuration](.github/agents/healing.json) on the PR base commit
 controls the workflow. Store the SAIA key as the `LLM_API_KEY` secret in the
 `ci-healer` environment. When `enabled` is true, the workflow automatically
-commits verified repairs to the PR branch. Set `enabled` to `false` to disable healing.
+commits policy-compliant patches to the PR branch. Set `enabled` to `false` to disable healing.
 
-With `autoFix` enabled (the default), a lint or formatting failure first triggers
-ESLint or Prettier on eligible PR files. A verified automatic fix uses zero Pi
-attempts. Set `autoFix` to `false` for agent-only runs. The Self-Healing Report records
-the setting, Pi attempts and model calls. The check duration sums captured
-command times and excludes runner setup.
+The healing job does not run the CI suite. It validates file paths, change
+limits and suppression rules. The publish job repeats that validation on a
+fresh checkout before committing. A patch can still break the build. Only
+the next CI run on the repair commit can mark the PR as self-healed.
+
+`maxAttempts` limits consecutive repair commits per developer push (1–6,
+default 1). With 2, a failed first repair can trigger one more attempt with
+the new CI logs and the previous repair diff. A regular developer commit
+resets the counter. Each attempt can start one Pi session with up to six
+model calls. No changes, escalation or a provider error stops the chain
+without a new commit. Manually rerunning an unchanged revision does not
+advance the commit counter.
+
+With `autoFix` enabled, the first attempt installs project dependencies only
+for lint or formatting failures. ESLint and Prettier may produce the entire
+patch. That commit counts as one attempt even when Pi was not called. Mixed
+failures also go to Pi, and retries go directly to Pi. Set `autoFix` to
+`false` for agent-only runs.
 
 Pi edits the PR checkout directly. It can read application TypeScript sources
 and edit only eligible files changed by the PR. The workflow skips Pi if the
-checkout contains a project-local `.pi` directory. The healing job installs
-dependencies once and checks formatting, lint, types, build and tests after
-each candidate. The publish job validates the diff again on a fresh checkout.
+checkout contains a project-local `.pi` directory.
 
 Only use this setup with trusted collaborators and dependencies. Project commands
 receive a limited environment without the model key, but they share the runner
@@ -44,29 +55,28 @@ push to the PR branch. Store the token as the `HEAL_TOKEN` secret in the
 `ci-apply` environment. Restrict access to this
 environment to trusted workflows and contributors.
 
-The publish step uses the PAT only for verified changes on the expected PR
-head. Normal PR CI runs again on the resulting commit. Its commit message
-records the parent SHA so the second run reports success or escalates without
-starting a new repair. A missing or rejected token fails publication.
+The publish step uses the PAT only on the expected PR head. Each repair
+commit records its parent SHA. The workflow counts consecutive matching
+commits in Git history. A missing or rejected token fails publication.
 
 ### Inspecting a repair
 
-Open **Heal → Diagnose and verify** in the Actions run for the failing commit.
+Open **Heal → Generate and validate repair patch** in the Actions run for the failing commit.
 Lines beginning with `[healing]` show progress while Pi runs.
 
 The PR conversation has two separate bot comments. **CI Report** tracks the
 latest checks. **Self-Healing Report** appears when a repair result is published
-and shows the latest repair, its source commit, verified files and timing.
-Expand the sections for local checks, diagnosis, agent activity and token usage.
+and shows the latest repair, its source commit, patched files and timing.
+Expand the sections for diagnosis, agent activity and token usage.
 The follow-up CI run updates the repair status in place and links to verification.
 The original healing run and its artifacts stay linked. A regular push leaves the
 last repair visible until another repair result replaces it.
 
 Download the `healing-<attempt>` artifact within seven days. It contains the
 `healing.json` repair result (including replacement file contents) and
-`agent-trace.json` with UTC events, repair status and timings. Attempt zero
-indicates automatic fixes or setup. `agentMs` measures Pi sessions including
-tools, `verificationMs` sums project checks and `durationMs` includes setup.
+`agent-trace.json` with UTC events, repair status and timings. The one-based
+`attempt` identifies the repair in its chain. `agentMs` measures Pi and its
+tools, and `durationMs` includes setup. Both describe the current attempt.
 Model timings measure observed Pi events, so they include client overhead.
 The trace omits prompts, raw model and tool output, private reasoning and
 patch contents. The diagnosis is a short model-provided explanation.
@@ -74,12 +84,11 @@ patch contents. The diagnosis is a short model-provided explanation.
 Configure `logging` in the base branch's [healing configuration](.github/agents/healing.json).
 The default `detailed` level records individual events. Use `summary` for
 session boundaries and aggregate metrics. Set `toolCalls` or `tokenUsage`
-to false to omit those data, or `verification` to false to omit individual
-check events. These settings do not disable checks or change the repair budget.
+to false to omit those data. These settings do not change the repair budget.
 
 With `apiErrors` enabled, a reported HTTP 401 or 403 maps to `AUTH_ERROR`,
 429 to `RATE_LIMIT`, 408 or 504 to `TIMEOUT` and other provider failures to
 `API_ERROR`. HTTP codes are recorded only when Pi exposes them. Disabling
 `apiErrors` groups provider failures under `API_ERROR` without the code.
-A successful healing result means the candidate passed local checks. The
-subsequent CI run determines the final `self-healed` status.
+`PATCH_VALIDATED` means the patch passed policy checks. A failed follow-up
+CI run with no eligible retries left results in `needs-human`.
