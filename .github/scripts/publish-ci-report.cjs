@@ -2,7 +2,9 @@ const { escapeHtml, readLog, formatLog } = require('./format-ci-logs.cjs')
 const { env } = require('node:process')
 const { writeFileSync } = require('node:fs')
 const { decide, repairMessage } = require('./repair-policy.cjs')
-const marker = '<!-- ci-pipeline-report -->'
+const ciMarker = '<!-- ci-pipeline-report -->'
+const healingMarker = '<!-- ci-self-healing-report -->'
+const sourceMarker = (sha) => `<!-- repair-source:${sha} -->`
 const labels = {
   success: '✅ Passed',
   failure: '❌ Failed',
@@ -44,7 +46,7 @@ function render(steps, status, sha, url) {
   }
   const passed = checks.filter((c) => c.status === 'success').length
   const seconds = checks.reduce((sum, c) => sum + c.durationMs, 0) / 1000
-  const header = `${marker}
+  const header = `${ciMarker}
 ### 🤖 CI Report
 **${labels[status]}** · \`${sha.slice(0, 7)}\` · ⏱️ ${seconds.toFixed(1)}s in checks · ${passed}/${checks.length} passed · [Workflow run](${url})`
   return { checks, body: [header, ...sections].join('\n\n') }
@@ -95,41 +97,42 @@ module.exports = async function report({ github, context, status, core }) {
   writeFileSync(env.RUNNER_TEMP + '/ci-report.json', JSON.stringify(data))
   core.setOutput('decision', data.decision)
   if (pr.head.repo?.full_name !== pr.base.repo.full_name) return
-  return publish(github, context, data.decision, (previous) => {
-    if (!previousFix) return result.body
-    const history =
-      previous
-        .split('<!-- healing -->')[1]
-        ?.split('**Verification**')[0]
-        .trimEnd()
-        .replace('Verified · submitting for CI', 'Repair committed')
-        .slice(0, 13000) || ''
-    return (
-      result.body + '\n\n<!-- healing -->' + history + '\n\n**Verification** · ' + data.decision
+  return publish(github, context, data.decision, async (upsert, find) => {
+    await upsert(ciMarker, result.body)
+    if (!previousFix) return
+
+    // Only the follow-up run for this exact repair may replace its status header.
+    const existing = find(healingMarker)
+    const source = sourceMarker(parent)
+    if (!existing?.body.includes(source)) return
+    const outcome = status === 'success' ? '✅ Self-healed' : '❌ Repair failed CI'
+    const verification = `[Verification run](${url}) · \`${pr.head.sha.slice(0, 7)}\``
+    await upsert(
+      healingMarker,
+      healingHeader(outcome, verification) + existing.body.slice(existing.body.indexOf(source))
     )
   })
 }
 
-async function publish(github, context, state, renderBody) {
+async function publish(github, context, state, writeReports) {
   const { repo } = context
   const pr = context.payload.pull_request
   const issue = { ...repo, issue_number: pr.number }
   const { issues, pulls } = github.rest
   const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 })
-  const existing = comments.find(
-    (c) => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker)
-  )
+  const find = (marker) =>
+    comments.find((c) => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker))
   const { data: current } = await pulls.get({ ...repo, pull_number: pr.number })
   if (current.head.sha !== pr.head.sha || current.state !== 'open') return false
   await updateLabels(issues, issue, current, state)
-  const body = renderBody(existing?.body || marker)
-  if (body.length > 65000) throw Error('CI report exceeds comment budget')
-  if (existing?.body === body) return true
-  if (existing) {
-    await issues.updateComment({ ...repo, comment_id: existing.id, body })
-  } else {
-    await issues.createComment({ ...issue, body })
+  async function upsert(marker, body) {
+    if (body.length > 65000) throw Error('Report exceeds comment budget')
+    const existing = find(marker)
+    if (existing?.body === body) return
+    if (existing) await issues.updateComment({ ...repo, comment_id: existing.id, body })
+    else await issues.createComment({ ...issue, body })
   }
+  await writeReports(upsert, find)
   return true
 }
 
@@ -141,69 +144,139 @@ async function updateLabels(issues, issue, current, state) {
   }
 }
 
-function section(title, rows) {
-  if (!rows.length) return ''
-  const text = rows.join('\n').replaceAll('\r', '').slice(0, 1800)
-  return `<details><summary>${title}</summary>\n<pre>${escapeHtml(text).replaceAll('\n', '&#10;').slice(0, 2100)}</pre>\n</details>`
+function healingHeader(outcome, detail) {
+  return `${healingMarker}
+### 🔧 Self-Healing Report
+
+**${outcome}** · ${detail}
+
+`
 }
 
-module.exports.annotate = async function ({ github, context, result: r }) {
-  const events = r.events ?? []
-  const details = [
-    r.state,
-    r.status === 'SUCCESS' ? null : r.status,
-    r.summary,
-    r.autoFix ? 'Auto-fix enabled' : 'Auto-fix disabled',
-    ...(r.model ? [r.model, 'Thinking ' + r.thinking, r.calls + ' model calls'] : []),
-    r.attempts + '/' + r.maxAttempts + ' Pi attempts',
-    r.tools == null ? null : r.tools + ' tool calls',
-    r.tokens == null ? null : r.tokens + ' tokens',
-    r.durationMs + ' ms total',
-    r.lines + ' changed lines',
-  ]
-    .filter(Boolean)
-    .join(' · ')
-  const diagnosis = Object.entries(r.diagnosis ?? {}).map(([key, value]) => key + ': ' + value)
+// Keep agent text and file names literal inside GitHub Markdown tables.
+function literal(value) {
+  return escapeHtml(
+    String(value ?? '—')
+      .replace(/[\r\n]+/g, ' ')
+      .slice(0, 400)
+  ).replace(/[\\`*_{}[\]()|~!@#]/g, (c) => `&#${c.charCodeAt(0)};`)
+}
+
+function table(columns, rows) {
+  const row = (cells) => '| ' + cells.join(' | ') + ' |'
+  let body = row(columns) + '\n' + row(columns.map(() => '---'))
+  for (const cells of rows) {
+    const line = row(cells.map(literal))
+    if (body.length + line.length > 8000)
+      return body + '\n\nSee the trace artifact for the full list.'
+    body += '\n' + line
+  }
+  return body
+}
+
+function section(title, columns, rows) {
+  if (!rows.length) return ''
+  return `<details>\n<summary>${title}</summary>\n\n${table(columns, rows)}\n\n</details>`
+}
+
+const duration = (ms) => (ms == null ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s')
+const count = (n) => (n == null ? '—' : n.toLocaleString('en-US'))
+
+function healingReport(r, context) {
+  const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
+  const verified = r.state === 'verified'
+  const outcome = verified
+    ? '⏳ Repair verified locally'
+    : r.state === 'skip'
+      ? '⏭️ Skipped'
+      : '⚠️ Needs human review'
+  const detail = verified
+    ? 'Awaiting commit and CI'
+    : [r.status, r.httpStatus && 'HTTP ' + r.httpStatus].filter(Boolean).map(literal).join(' · ')
+  const diagnosis = r.diagnosis ?? {}
+  const findings = [
+    ['Failure', diagnosis.diagnosis],
+    ['Root cause', diagnosis.rootCause],
+    ['Proposed change', diagnosis.solution],
+    ['Rationale', diagnosis.justification],
+  ].filter(([, value]) => value)
   const activity = []
   const checks = []
   const tokens = []
-  for (const e of events) {
-    const prefix = e.attempt ? 'Pi ' + e.attempt : 'Auto'
-    const time = e.durationMs == null ? '' : ' · ' + e.durationMs + ' ms'
+  for (const e of r.events ?? []) {
+    const attempt = e.attempt || 'Auto'
     if (e.event === 'model.end') {
-      activity.push(`${prefix} · Call ${e.call} · ${e.stop}${time}`)
-      if (e.usage)
-        tokens.push(
-          'Call ' +
-            e.call +
-            ' · ' +
-            Object.entries(e.usage)
-              .map(([k, v]) => k + ' ' + v)
-              .join(' · ')
-        )
+      activity.push([attempt, 'Model call ' + e.call, e.status ?? e.stop, duration(e.durationMs)])
+      const u = e.usage
+      if (u)
+        tokens.push([
+          e.call,
+          ...[u.input, u.output, u.cacheRead, u.cacheWrite, u.totalTokens].map(count),
+        ])
     }
     if (e.event === 'tool.end')
-      activity.push(`${prefix} · ${e.tool} ${e.path ?? ''} · ${e.status}${time}`)
-    if (e.event === 'check.end') checks.push(`${prefix} · ${e.check} · ${e.status}${time}`)
+      activity.push([
+        attempt,
+        [e.tool, e.path].filter(Boolean).join(' '),
+        e.status,
+        duration(e.durationMs),
+      ])
+    if (e.event === 'check.end')
+      checks.push([
+        attempt,
+        e.check,
+        e.status === 'SUCCESS' ? '✅ Passed' : '❌ Failed',
+        duration(e.durationMs),
+      ])
   }
-  const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
+  const files = r.changes.map((c) => c.path)
   const parts = [
-    '### 🔧 Self-Healing',
-    '<pre>' + escapeHtml(details.replace(/[\r\n]/g, ' ')).slice(0, 1200) + '</pre>',
-    r.agentMs == null
-      ? ''
-      : `Agent ${r.agentMs} ms · Verification ${r.verificationMs} ms · [Run and artifacts](${url})`,
-    section('Diagnosis', diagnosis),
-    section('Agent activity', activity),
-    section(
-      'Modified files',
-      r.changes.map((c) => c.path)
+    `Source \`${r.head.slice(0, 7)}\` · [Healing run and artifacts](${url})`,
+    '**Summary** · ' + literal(r.summary),
+    files.length
+      ? '**Verified patch** · ' +
+        count(r.lines) +
+        ' changed lines\n' +
+        files.map((path) => '- ' + literal(path)).join('\n')
+      : '**No verified patch**',
+    table(
+      ['Total time', 'Pi attempts', 'Model calls', 'Tool calls', 'Tokens'],
+      [
+        [
+          duration(r.durationMs),
+          r.attempts + '/' + r.maxAttempts,
+          count(r.calls),
+          count(r.tools),
+          count(r.tokens),
+        ],
+      ]
     ),
-    section('Verification', checks),
-    section('Token usage', tokens),
+    `Agent **${duration(r.agentMs)}** · Local checks **${duration(r.verificationMs)}**`,
+    [
+      r.model && 'Model ' + literal(r.model),
+      r.thinking && 'Thinking ' + literal(r.thinking),
+      'Auto-fix ' + (r.autoFix ? 'on' : 'off'),
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    section('Local verification', ['Attempt', 'Check', 'Result', 'Time'], checks),
+    section('Agent diagnosis', ['Finding', 'Agent explanation'], findings),
+    section('Agent activity', ['Attempt', 'Action', 'Result', 'Time'], activity),
+    section(
+      'Token usage',
+      ['Call', 'Input', 'Output', 'Cache read', 'Cache write', 'Total'],
+      tokens
+    ),
   ]
-  return publish(github, context, r.state, (previous) => {
-    const header = previous.split('<!-- healing -->')[0].trimEnd()
-    return header + '\n\n<!-- healing -->\n' + parts.filter(Boolean).join('\n\n')
-  })
+  return (
+    healingHeader(outcome, detail) +
+    sourceMarker(r.head) +
+    '\n\n' +
+    parts.filter(Boolean).join('\n\n')
+  )
 }
+
+module.exports.annotate = ({ github, context, result }) =>
+  publish(github, context, result.state, (upsert) =>
+    upsert(healingMarker, healingReport(result, context))
+  )

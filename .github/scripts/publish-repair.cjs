@@ -42,10 +42,13 @@ async function apply({ github, context, core }, result, repo) {
   const token = process.env.HEAL_TOKEN
   if (!token) {
     const summary = 'Missing HEAL_TOKEN in the ci-apply environment'
-    await annotate({ github, context, result: { ...result, state: 'needs-human', summary } })
+    await annotate({
+      github,
+      context,
+      result: { ...result, state: 'needs-human', status: 'PUBLISH_FAILED', summary },
+    })
     return core.setFailed(summary)
   }
-  result.state = 'Verified · submitting for CI'
   if (!(await annotate({ github, context, result }))) return
   try {
     await createCommit(pr, result.changes, token)
@@ -53,7 +56,12 @@ async function apply({ github, context, core }, result, repo) {
     await annotate({
       github,
       context,
-      result: { ...result, state: 'needs-human', summary: 'Could not create repair commit' },
+      result: {
+        ...result,
+        state: 'needs-human',
+        status: 'PUBLISH_FAILED',
+        summary: 'Could not create repair commit',
+      },
     })
     core.setFailed('Could not create repair commit')
   }
