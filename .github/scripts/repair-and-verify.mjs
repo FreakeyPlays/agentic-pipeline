@@ -28,7 +28,6 @@ const guard = fileURLToPath(new URL('./pi-tool-guard.mjs', import.meta.url))
 const readJSON = (path) => JSON.parse(readFileSync(path, 'utf8'))
 
 const healing = readJSON(join(agents, 'healing.json'))
-const logging = healing.logging ?? {}
 const clean = (value) =>
   sanitize(apiKey ? String(value).replaceAll(apiKey, '***') : String(value))
     .replace(/[\r\n]+/g, ' ')
@@ -158,8 +157,8 @@ async function heal(report, repo) {
   const metrics = {
     maxAttempts: maxAttempts(healing),
     autoFix: healing.autoFix ?? true,
-    tokens: logging.tokenUsage === false ? undefined : 0,
-    tools: logging.toolCalls === false ? undefined : 0,
+    tokens: 0,
+    tools: 0,
     agentMs: 0,
     runAttempt: Number(env.GITHUB_RUN_ATTEMPT || 1),
     calls: 0,
@@ -168,24 +167,17 @@ async function heal(report, repo) {
     head: report.head,
     runId: report.runId,
   }
-  const trace = createTrace(logging, metrics)
-  trace.log('healing.start', {}, true)
+  const trace = createTrace(metrics)
+  trace.log('healing.start')
   const finish = (state, summary, changes = [], code = 'CONFIG_ERROR', httpStatus) => {
     const status = state === 'ready' ? 'PATCH_VALIDATED' : state === 'skip' ? 'SKIPPED' : code
     const durationMs = Date.now() - start
-    trace.log('healing.end', { status, httpStatus, durationMs }, true)
+    trace.log('healing.end', { status, httpStatus, durationMs })
     const result = { ...metrics, state, status, httpStatus, summary: clean(summary), durationMs }
     writeFileSync('agent-trace.json', JSON.stringify({ ...result, events: trace.events }, null, 2))
     return { ...result, changes }
   }
   if (decide(report, completed, healing) !== 'heal') return finish('skip', 'Ineligible run')
-  if (
-    !['summary', 'detailed'].includes(logging.level ?? 'detailed') ||
-    ['toolCalls', 'tokenUsage', 'apiErrors'].some(
-      (k) => k in Object(logging) && typeof logging[k] !== 'boolean'
-    )
-  )
-    return finish('needs-human', 'Invalid logging configuration')
   if (typeof metrics.autoFix !== 'boolean') return finish('needs-human', 'Expected boolean autoFix')
   if (!repo.files.length || repo.files.length > 5)
     return finish(
@@ -233,7 +225,7 @@ async function heal(report, repo) {
     const timeout = 300000 - (Date.now() - start)
     if (timeout <= 0) throw new RepairError('TIMEOUT', 'Healing time budget exhausted')
     stage = 'INVALID_RESPONSE'
-    trace.log('agent.start', { model: metrics.model }, true)
+    trace.log('agent.start', { model: metrics.model })
     const begin = Date.now()
     let result
     try {
@@ -252,7 +244,7 @@ async function heal(report, repo) {
       )
     } finally {
       metrics.agentMs = Date.now() - begin
-      trace.log('agent.end', { durationMs: metrics.agentMs }, true)
+      trace.log('agent.end', { durationMs: metrics.agentMs })
     }
     if (result.escalate) return finish('needs-human', result.escalate, [], 'ESCALATED')
     if (typeof result.summary !== 'string' || !result.summary.trim()) throw Error('Missing summary')

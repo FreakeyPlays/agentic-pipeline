@@ -9,8 +9,7 @@ export class RepairError extends Error {
 }
 
 // Never forward raw provider errors. They may echo headers, prompts or source code.
-export function providerError(message, logging) {
-  if (logging.apiErrors === false) return new RepairError('API_ERROR', 'Model request failed')
+export function providerError(message) {
   const raw = String(message ?? '')
   const status =
     Number(
@@ -31,11 +30,9 @@ export function providerError(message, logging) {
   )
 }
 
-export function createTrace(logging, metrics) {
+export function createTrace(metrics) {
   const events = []
-  const detailed = logging.level !== 'summary'
-  const log = (event, fields = {}, always = false) => {
-    if (!detailed && !always) return
+  const log = (event, fields = {}) => {
     const entry = { at: new Date().toISOString(), attempt: metrics.attempt, event, ...fields }
     events.push(entry)
     console.log('[healing]', JSON.stringify(entry))
@@ -60,29 +57,23 @@ export function createTrace(logging, metrics) {
         last = m
         metrics.calls++
         const fields = { call: metrics.calls, durationMs: started == null ? null : now - started }
-        if (logging.tokenUsage !== false) {
-          const usage = {}
-          for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens']) {
-            const n = m.usage?.[key]
-            if (Number.isSafeInteger(n) && n >= 0) usage[key] = n
-          }
-          fields.usage = usage
-          metrics.tokens += usage.totalTokens ?? 0
+        const usage = {}
+        for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens']) {
+          const n = m.usage?.[key]
+          if (Number.isSafeInteger(n) && n >= 0) usage[key] = n
         }
+        fields.usage = usage
+        metrics.tokens += usage.totalTokens ?? 0
         const stop = ['stop', 'toolUse', 'length', 'error', 'aborted'].includes(m.stopReason)
           ? m.stopReason
           : 'unknown'
         if (stop === 'error') {
-          const error = providerError(m.errorMessage, logging)
+          const error = providerError(m.errorMessage)
           fields.status = error.code
           fields.httpStatus = error.httpStatus
         }
         log('model.end', { ...fields, stop })
         started = undefined
-      }
-      if (logging.toolCalls === false) {
-        if (e.type === 'tool_execution_end' && e.isError) toolFailed = true
-        return
       }
       if (e.type === 'tool_execution_start') {
         const path = e.args?.path
@@ -107,7 +98,7 @@ export function createTrace(logging, metrics) {
       }
     }
     function result() {
-      if (last?.stopReason === 'error') throw providerError(last.errorMessage, logging)
+      if (last?.stopReason === 'error') throw providerError(last.errorMessage)
       if (last?.stopReason === 'length')
         throw new RepairError('INVALID_RESPONSE', 'Model output truncated')
       if (last?.stopReason !== 'stop')
