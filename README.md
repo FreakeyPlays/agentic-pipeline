@@ -19,8 +19,8 @@ Additionally we defined a folder structure. GitHub Workflows already have a pref
 
 The [healing configuration](.github/agents/healing.json) on the PR base commit
 controls the workflow. Store the SAIA key as the `LLM_API_KEY` secret in the
-`ci-healer` environment. In `propose` mode the workflow publishes verified
-changes as an artifact and never pushes them.
+`ci-healer` environment. When `enabled` is true, the workflow automatically
+commits verified repairs to the PR branch. Set `enabled` to `false` to disable healing.
 
 With `autoFix` enabled (the default), a lint or formatting failure first triggers
 ESLint or Prettier on eligible PR files. A verified automatic fix uses zero Pi
@@ -38,10 +38,10 @@ Only use this setup with trusted collaborators and dependencies. Project command
 receive a limited environment without the model key, but they share the runner
 with Pi. The write token stays in the separate publish job.
 
-To enable commits, create an expiring fine-grained personal access token for
+Create an expiring fine-grained personal access token for
 this repository with **Contents: Read and write**. The account must be able to
 push to the PR branch. Store the token as the `HEAL_TOKEN` secret in the
-`ci-apply` environment, then set `mode` to `apply`. Restrict access to this
+`ci-apply` environment. Restrict access to this
 environment to trusted workflows and contributors.
 
 The publish step uses the PAT only for verified changes on the expected PR
@@ -58,7 +58,7 @@ Expand the comment sections for the diagnosis, model and tool activity, modified
 files, verification results and token usage.
 
 Download the `healing-<attempt>` artifact within seven days. It contains the
-existing `healing.json` proposal (including replacement file contents) and
+`healing.json` repair result (including replacement file contents) and
 `agent-trace.json` with UTC events, repair status and timings. Attempt zero
 indicates automatic fixes or setup. `agentMs` measures Pi sessions including
 tools, `verificationMs` sums project checks and `durationMs` includes setup.

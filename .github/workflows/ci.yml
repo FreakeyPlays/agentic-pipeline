@@ -183,7 +183,7 @@ jobs:
           name: healing-${{ github.run_attempt }}
           path: input
 
-      - name: Publish outcome and optionally commit
+      - name: Report outcome and commit verified repairs
         uses: actions/github-script@v7
         env:
           HEAL_TOKEN: ${{ needs.heal.outputs.should_commit == 'true' && secrets.HEAL_TOKEN || '' }}
