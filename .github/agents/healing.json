@@ -8,7 +8,6 @@
     "level": "detailed",
     "toolCalls": true,
     "tokenUsage": true,
-    "verification": true,
     "apiErrors": true
   }
 }

@@ -87,22 +87,63 @@ function source(directory, base, head) {
     files,
     validate,
     checkFiles: () => files.forEach(file),
+    lastRepair: () => diff(head + '^', head, '--', ...files).slice(0, 8000),
     diff: () => diff(range, '--', ...files).slice(0, 16000),
   }
 }
 
-function decide(report) {
-  if (report.previousFix) return report.status === 'success' ? 'self-healed' : 'needs-human'
-  if (report.status !== 'failure' || !report.internal) return 'skip'
-  const failed = report.checks.filter((c) => c.status === 'failure')
-  if (failed.some((c) => !['format', 'lint', 'typecheck', 'build', 'test'].includes(c.id)))
-    return 'skip'
-  if (!failed.length || report.checks.find((c) => c.id === 'install')?.status !== 'success')
-    return 'skip'
-  return 'heal'
+const attemptLimit = 6
+
+function maxAttempts({ maxAttempts = 1 }) {
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > attemptLimit)
+    throw Error('maxAttempts must be an integer from 1 to ' + attemptLimit)
+  return maxAttempts
 }
+
+// A repair counts only if its trailer identifies its sole, actual parent.
+// Recompute the chain in each checkout. Reruns and edited comments cannot reset it.
+function repairHistory(directory, head) {
+  const log = execFileSync(
+    'git',
+    [
+      '-C',
+      directory,
+      'log',
+      '--first-parent',
+      '-' + attemptLimit,
+      '-z',
+      '--format=%P%n%B',
+      head,
+      '--',
+    ],
+    { encoding: 'utf8' }
+  )
+  const repairs = []
+  for (const entry of log.split('\0')) {
+    const [parent, ...body] = entry.split('\n')
+    if (!parent || parent.includes(' ')) break
+    const message = repairMessage(parent)
+    if (body.join('\n').trimEnd() !== message.headline + '\n\n' + message.body) break
+    repairs.push(parent)
+  }
+  return repairs
+}
+
+function decide(report, completed, config) {
+  if (completed && report.status === 'success') return 'self-healed'
+  const stop = completed ? 'needs-human' : 'skip'
+  if (report.status !== 'failure' || !report.internal || config.enabled !== true) return stop
+  if (completed >= maxAttempts(config)) return stop
+  const failed = report.checks.filter((c) => c.status === 'failure')
+  if (!failed.length || report.checks.find((c) => c.id === 'install')?.status !== 'success')
+    return stop
+  return failed.every((c) => ['format', 'lint', 'typecheck', 'build', 'test'].includes(c.id))
+    ? 'heal'
+    : stop
+}
+
 function repairMessage(parent) {
   return { headline: 'fix(ci): repair failed checks', body: 'CI-Heal: ' + parent }
 }
 
-module.exports = { eligible, safePath, source, decide, repairMessage }
+module.exports = { eligible, safePath, source, decide, repairMessage, repairHistory, maxAttempts }

@@ -1,7 +1,7 @@
 const { escapeHtml, readLog, formatLog } = require('./format-ci-logs.cjs')
 const { env } = require('node:process')
 const { writeFileSync } = require('node:fs')
-const { decide, repairMessage } = require('./repair-policy.cjs')
+const { decide, repairHistory, maxAttempts } = require('./repair-policy.cjs')
 const ciMarker = '<!-- ci-pipeline-report -->'
 const healingMarker = '<!-- ci-self-healing-report -->'
 const sourceMarker = (sha) => `<!-- repair-source:${sha} -->`
@@ -58,15 +58,8 @@ module.exports = async function report({ github, context, status, core }) {
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${runId}`
   const result = render(JSON.parse(env.CI_STEPS), status, pr.head.sha, url)
   const internal = pr.head.repo?.full_name === pr.base.repo.full_name && pr.user.type !== 'Bot'
-  const { data: commit } = await github.rest.repos.getCommit({ ...repo, ref: pr.head.sha })
-  const parent = commit.parents[0]?.sha
-  // A PAT commit has a human author. This marker only stops retries and labels the result.
-  const { headline, body: trailer } = repairMessage(parent)
-  const previousFix = Boolean(
-    parent &&
-    commit.parents.length === 1 &&
-    commit.commit.message.trimEnd() === headline + '\n\n' + trailer
-  )
+  const repairs = repairHistory('.', pr.head.sha)
+  const parent = repairs[0]
   const data = {
     runId,
     pr: pr.number,
@@ -74,12 +67,12 @@ module.exports = async function report({ github, context, status, core }) {
     base: pr.base.sha,
     tested: context.sha,
     internal,
-    previousFix,
+    completedRepairs: repairs.length,
     status,
     checks: result.checks,
   }
-  data.decision = decide(data)
-  if (data.decision === 'heal') {
+  let config = { enabled: false }
+  if (internal && status === 'failure') {
     // A PR must not opt itself into healing. The first rollout has no base config yet.
     try {
       const { data: file } = await github.rest.repos.getContent({
@@ -87,25 +80,31 @@ module.exports = async function report({ github, context, status, core }) {
         ref: pr.base.sha,
         path: '.github/agents/healing.json',
       })
-      const config = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'))
-      if (config.enabled !== true) data.decision = 'skip'
+      const baseConfig = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'))
+      maxAttempts(baseConfig)
+      config = baseConfig
     } catch {
-      data.decision = 'skip'
-      core.warning('Healing disabled because the base configuration could not be read.')
+      core.warning('Healing disabled because the base configuration is missing or invalid.')
     }
   }
+  data.decision = decide(data, repairs.length, config)
   writeFileSync(env.RUNNER_TEMP + '/ci-report.json', JSON.stringify(data))
   core.setOutput('decision', data.decision)
   if (pr.head.repo?.full_name !== pr.base.repo.full_name) return
   return publish(github, context, data.decision, async (upsert, find) => {
     await upsert(ciMarker, result.body)
-    if (!previousFix) return
+    if (!parent) return
 
     // Only the follow-up run for this exact repair may replace its status header.
     const existing = find(healingMarker)
     const source = sourceMarker(parent)
     if (!existing?.body.includes(source)) return
-    const outcome = status === 'success' ? '✅ Self-healed' : '❌ Repair failed CI'
+    const outcome =
+      status === 'success'
+        ? '✅ Self-healed'
+        : data.decision === 'heal'
+          ? '🔄 Repair failed CI · retrying'
+          : '❌ Repair failed CI · needs human review'
     const verification = `[Verification run](${url}) · \`${pr.head.sha.slice(0, 7)}\``
     await upsert(
       healingMarker,
@@ -184,13 +183,13 @@ const count = (n) => (n == null ? '—' : n.toLocaleString('en-US'))
 
 function healingReport(r, context) {
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
-  const verified = r.state === 'verified'
-  const outcome = verified
-    ? '⏳ Repair verified locally'
+  const ready = r.state === 'ready'
+  const outcome = ready
+    ? '⏳ Patch validated'
     : r.state === 'skip'
       ? '⏭️ Skipped'
       : '⚠️ Needs human review'
-  const detail = verified
+  const detail = ready
     ? 'Awaiting commit and CI'
     : [r.status, r.httpStatus && 'HTTP ' + r.httpStatus].filter(Boolean).map(literal).join(' · ')
   const diagnosis = r.diagnosis ?? {}
@@ -201,7 +200,6 @@ function healingReport(r, context) {
     ['Rationale', diagnosis.justification],
   ].filter(([, value]) => value)
   const activity = []
-  const checks = []
   const tokens = []
   for (const e of r.events ?? []) {
     const attempt = e.attempt || 'Auto'
@@ -221,37 +219,30 @@ function healingReport(r, context) {
         e.status,
         duration(e.durationMs),
       ])
-    if (e.event === 'check.end')
-      checks.push([
-        attempt,
-        e.check,
-        e.status === 'SUCCESS' ? '✅ Passed' : '❌ Failed',
-        duration(e.durationMs),
-      ])
   }
   const files = r.changes.map((c) => c.path)
   const parts = [
     `Source \`${r.head.slice(0, 7)}\` · [Healing run and artifacts](${url})`,
     '**Summary** · ' + literal(r.summary),
     files.length
-      ? '**Verified patch** · ' +
+      ? '**Repair patch** · ' +
         count(r.lines) +
         ' changed lines\n' +
         files.map((path) => '- ' + literal(path)).join('\n')
-      : '**No verified patch**',
+      : '**No patch to commit**',
     table(
-      ['Total time', 'Pi attempts', 'Model calls', 'Tool calls', 'Tokens'],
+      ['Total time', 'Repair attempt', 'Model calls', 'Tool calls', 'Tokens'],
       [
         [
           duration(r.durationMs),
-          r.attempts + '/' + r.maxAttempts,
+          r.attempt + '/' + r.maxAttempts,
           count(r.calls),
           count(r.tools),
           count(r.tokens),
         ],
       ]
     ),
-    `Agent **${duration(r.agentMs)}** · Local checks **${duration(r.verificationMs)}**`,
+    `Agent **${duration(r.agentMs)}**`,
     [
       r.model && 'Model ' + literal(r.model),
       r.thinking && 'Thinking ' + literal(r.thinking),
@@ -259,7 +250,6 @@ function healingReport(r, context) {
     ]
       .filter(Boolean)
       .join(' · '),
-    section('Local verification', ['Attempt', 'Check', 'Result', 'Time'], checks),
     section('Agent diagnosis', ['Finding', 'Agent explanation'], findings),
     section('Agent activity', ['Attempt', 'Action', 'Result', 'Time'], activity),
     section(
