@@ -81,14 +81,10 @@ Model timings measure observed Pi events, so they include client overhead.
 The trace omits prompts, raw model and tool output, private reasoning and
 patch contents. The diagnosis is a short model-provided explanation.
 
-Configure `logging` in the base branch's [healing configuration](.github/agents/healing.json).
-The default `detailed` level records individual events. Use `summary` for
-session boundaries and aggregate metrics. Set `toolCalls` or `tokenUsage`
-to false to omit those data. These settings do not change the repair budget.
+Every healing run records detailed events, tool calls and available token usage.
+Provider errors are classified without storing raw responses. HTTP 401 or 403
+maps to `AUTH_ERROR`, 429 to `RATE_LIMIT`, 408 or 504 to `TIMEOUT` and other
+provider failures to `API_ERROR`. HTTP codes are recorded only when Pi exposes them.
 
-With `apiErrors` enabled, a reported HTTP 401 or 403 maps to `AUTH_ERROR`,
-429 to `RATE_LIMIT`, 408 or 504 to `TIMEOUT` and other provider failures to
-`API_ERROR`. HTTP codes are recorded only when Pi exposes them. Disabling
-`apiErrors` groups provider failures under `API_ERROR` without the code.
 `PATCH_VALIDATED` means the patch passed policy checks. A failed follow-up
 CI run with no eligible retries left results in `needs-human`.
