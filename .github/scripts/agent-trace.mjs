@@ -1,0 +1,127 @@
+import { eligible } from './repair-policy.cjs'
+
+export class RepairError extends Error {
+  constructor(code, message, httpStatus) {
+    super(message)
+    this.code = code
+    this.httpStatus = httpStatus
+  }
+}
+
+// Never forward raw provider errors. They may echo headers, prompts or source code.
+export function providerError(message, logging) {
+  if (logging.apiErrors === false) return new RepairError('API_ERROR', 'Model request failed')
+  const raw = String(message ?? '')
+  const status =
+    Number(
+      raw.match(/^(?:Error:\s*)?(?:HTTP(?:\/\d\.\d)?\s+|status(?: code)?[: ]+)?([45]\d\d)\b/i)?.[1]
+    ) || undefined
+  const code =
+    {
+      401: 'AUTH_ERROR',
+      403: 'AUTH_ERROR',
+      429: 'RATE_LIMIT',
+      408: 'TIMEOUT',
+      504: 'TIMEOUT',
+    }[status] ?? (!status && /timed? ?out|timeout|ETIMEDOUT/i.test(raw) ? 'TIMEOUT' : 'API_ERROR')
+  return new RepairError(
+    code,
+    status ? `Model request failed (HTTP ${status})` : 'Model request failed',
+    status
+  )
+}
+
+export function createTrace(logging, metrics) {
+  const events = []
+  const detailed = logging.level !== 'summary'
+  const log = (event, fields = {}, always = false) => {
+    if (!detailed && !always) return
+    const entry = { at: new Date().toISOString(), attempt: metrics.attempts, event, ...fields }
+    events.push(entry)
+    console.log('[healing]', JSON.stringify(entry))
+  }
+
+  // Create a new listener per Pi process. Only allowlisted metadata leaves this function.
+  function session() {
+    const tools = new Map()
+    let started, last
+    let toolFailed = false
+    function accept(e) {
+      const now = Date.now()
+      const m = e.message
+      if (
+        e.type === 'turn_start' ||
+        (e.type === 'message_start' && m?.role === 'assistant' && started == null)
+      ) {
+        started = now
+        log('model.start', { call: metrics.calls + 1 })
+      }
+      if (e.type === 'message_end' && m?.role === 'assistant') {
+        last = m
+        metrics.calls++
+        const fields = { call: metrics.calls, durationMs: started == null ? null : now - started }
+        if (logging.tokenUsage !== false) {
+          const usage = {}
+          for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens']) {
+            const n = m.usage?.[key]
+            if (Number.isSafeInteger(n) && n >= 0) usage[key] = n
+          }
+          fields.usage = usage
+          metrics.tokens += usage.totalTokens ?? 0
+        }
+        const stop = ['stop', 'toolUse', 'length', 'error', 'aborted'].includes(m.stopReason)
+          ? m.stopReason
+          : 'unknown'
+        if (stop === 'error') {
+          const error = providerError(m.errorMessage, logging)
+          fields.status = error.code
+          fields.httpStatus = error.httpStatus
+        }
+        log('model.end', { ...fields, stop })
+        started = undefined
+      }
+      if (logging.toolCalls === false) {
+        if (e.type === 'tool_execution_end' && e.isError) toolFailed = true
+        return
+      }
+      if (e.type === 'tool_execution_start') {
+        const path = e.args?.path
+        const tool = ['read', 'edit', 'ls'].includes(e.toolName) ? e.toolName : 'other'
+        const safe =
+          typeof path === 'string' &&
+          path.length <= 240 &&
+          (eligible(path) || /^packages(?:\/[\w-]+(?:\/src(?:\/[\w-]+)*)?)?$/.test(path))
+        const fields = { tool, path: safe ? path : undefined, id: ++metrics.tools }
+        tools.set(e.toolCallId, { started: now, fields })
+        log('tool.start', fields)
+      }
+      if (e.type === 'tool_execution_end') {
+        const call = tools.get(e.toolCallId)
+        tools.delete(e.toolCallId)
+        if (e.isError) toolFailed = true
+        log('tool.end', {
+          ...call?.fields,
+          durationMs: call ? now - call.started : null,
+          status: e.isError ? 'TOOL_ERROR' : 'SUCCESS',
+        })
+      }
+    }
+    function result() {
+      if (last?.stopReason === 'error') throw providerError(last.errorMessage, logging)
+      if (last?.stopReason === 'length')
+        throw new RepairError('INVALID_RESPONSE', 'Model output truncated')
+      if (last?.stopReason !== 'stop')
+        throw new RepairError(
+          toolFailed ? 'TOOL_ERROR' : 'INVALID_RESPONSE',
+          'Incomplete model response'
+        )
+      const text = last.content
+        .filter((c) => c.type === 'text')
+        .map((c) => c.text)
+        .join('')
+      return JSON.parse(text)
+    }
+    return { accept, result }
+  }
+  return { events, log, session }
+}

@@ -102,7 +102,8 @@ module.exports = async function report({ github, context, status, core }) {
         .split('<!-- healing -->')[1]
         ?.split('**Verification**')[0]
         .trimEnd()
-        .slice(0, 2000) || ''
+        .replace('Verified · submitting for CI', 'Repair committed')
+        .slice(0, 13000) || ''
     return (
       result.body + '\n\n<!-- healing -->' + history + '\n\n**Verification** · ' + data.decision
     )
@@ -140,26 +141,69 @@ async function updateLabels(issues, issue, current, state) {
   }
 }
 
-module.exports.annotate = async function ({ github, context, result }) {
+function section(title, rows) {
+  if (!rows.length) return ''
+  const text = rows.join('\n').replaceAll('\r', '').slice(0, 1800)
+  return `<details><summary>${title}</summary>\n<pre>${escapeHtml(text).replaceAll('\n', '&#10;').slice(0, 2100)}</pre>\n</details>`
+}
+
+module.exports.annotate = async function ({ github, context, result: r }) {
+  const events = r.events ?? []
   const details = [
-    result.state,
-    result.summary,
-    result.autoFix ? 'Auto-fix enabled' : 'Auto-fix disabled',
-    ...(result.model
-      ? [result.model, 'Thinking ' + result.thinking, result.calls + ' model calls']
-      : []),
-    result.attempts + '/' + result.maxAttempts + ' Pi attempts',
-    result.tokens + ' tokens',
-    result.durationMs + ' ms',
-    result.lines + ' changed lines',
-  ].join(' · ')
-  return publish(github, context, result.state, (previous) => {
+    r.state,
+    r.status === 'SUCCESS' ? null : r.status,
+    r.summary,
+    r.autoFix ? 'Auto-fix enabled' : 'Auto-fix disabled',
+    ...(r.model ? [r.model, 'Thinking ' + r.thinking, r.calls + ' model calls'] : []),
+    r.attempts + '/' + r.maxAttempts + ' Pi attempts',
+    r.tools == null ? null : r.tools + ' tool calls',
+    r.tokens == null ? null : r.tokens + ' tokens',
+    r.durationMs + ' ms total',
+    r.lines + ' changed lines',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const diagnosis = Object.entries(r.diagnosis ?? {}).map(([key, value]) => key + ': ' + value)
+  const activity = []
+  const checks = []
+  const tokens = []
+  for (const e of events) {
+    const prefix = e.attempt ? 'Pi ' + e.attempt : 'Auto'
+    const time = e.durationMs == null ? '' : ' · ' + e.durationMs + ' ms'
+    if (e.event === 'model.end') {
+      activity.push(`${prefix} · Call ${e.call} · ${e.stop}${time}`)
+      if (e.usage)
+        tokens.push(
+          'Call ' +
+            e.call +
+            ' · ' +
+            Object.entries(e.usage)
+              .map(([k, v]) => k + ' ' + v)
+              .join(' · ')
+        )
+    }
+    if (e.event === 'tool.end')
+      activity.push(`${prefix} · ${e.tool} ${e.path ?? ''} · ${e.status}${time}`)
+    if (e.event === 'check.end') checks.push(`${prefix} · ${e.check} · ${e.status}${time}`)
+  }
+  const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
+  const parts = [
+    '### 🔧 Self-Healing',
+    '<pre>' + escapeHtml(details.replace(/[\r\n]/g, ' ')).slice(0, 1200) + '</pre>',
+    r.agentMs == null
+      ? ''
+      : `Agent ${r.agentMs} ms · Verification ${r.verificationMs} ms · [Run and artifacts](${url})`,
+    section('Diagnosis', diagnosis),
+    section('Agent activity', activity),
+    section(
+      'Modified files',
+      r.changes.map((c) => c.path)
+    ),
+    section('Verification', checks),
+    section('Token usage', tokens),
+  ]
+  return publish(github, context, r.state, (previous) => {
     const header = previous.split('<!-- healing -->')[0].trimEnd()
-    return (
-      header +
-      '\n\n<!-- healing -->\n### 🔧 Self-Healing\n<pre>' +
-      escapeHtml(details.replace(/[\r\n]/g, ' ').slice(0, 800)) +
-      '</pre>'
-    )
+    return header + '\n\n<!-- healing -->\n' + parts.filter(Boolean).join('\n\n')
   })
 }

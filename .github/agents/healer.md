@@ -12,6 +12,8 @@ validation and tests. Never hide diagnostics or weaken checks. Keep the patch
 minimal and within 100 added plus deleted lines. The workflow checks it after you finish.
 Finish within the supplied turn budget, including the final response.
 
-After editing, respond with one JSON object containing a short summary of the
-cause and fix, for example `{"summary":"Corrected the port type"}`. If unsafe,
-uncertain, flaky or unrelated, return `{"escalate":"short reason"}`. No Markdown.
+After editing, return one JSON object with short plain-text fields:
+{"diagnosis":"Observed failure","rootCause":"What caused it","solution":"Change made","justification":"Why the change preserves expected behavior","summary":"One-line repair summary"}
+Give evidence-based conclusions only. Do not include private reasoning, code
+snippets, credentials, or raw logs. If unsafe, uncertain, flaky or unrelated,
+return {"escalate":"short reason"}. No Markdown.

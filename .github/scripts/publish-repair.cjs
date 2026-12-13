@@ -1,6 +1,6 @@
 const { source, repairMessage } = require('./repair-policy.cjs')
 const { annotate } = require('./publish-ci-report.cjs')
-const { readFileSync } = require('node:fs')
+const { readFileSync, existsSync } = require('node:fs')
 
 async function createCommit(pr, changes, token) {
   const input = {
@@ -67,6 +67,9 @@ async function apply({ github, context, core }, result, repo, mode) {
 module.exports = async function publish(args) {
   const pr = args.context.payload.pull_request
   const result = JSON.parse(readFileSync('input/healing.json', 'utf8'))
+  if (existsSync('input/agent-trace.json')) {
+    result.events = JSON.parse(readFileSync('input/agent-trace.json', 'utf8')).events
+  }
   const healing = require('../agents/healing.json')
   if (healing?.enabled !== true) return
   return apply(args, result, source('source', pr.base.sha, pr.head.sha), healing.mode)

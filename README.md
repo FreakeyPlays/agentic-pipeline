@@ -48,3 +48,33 @@ The publish step uses the PAT only for verified changes on the expected PR
 head. Normal PR CI runs again on the resulting commit. Its commit message
 records the parent SHA so the second run reports success or escalates without
 starting a new repair. A missing or rejected token fails publication.
+
+### Inspecting a repair
+
+Open **Heal → Diagnose and verify** in the Actions run for the failing commit.
+Lines beginning with `[healing]` show progress while Pi runs. The PR comment
+links back to that run even after a repair commit starts a second CI run.
+Expand the comment sections for the diagnosis, model and tool activity, modified
+files, verification results and token usage.
+
+Download the `healing-<attempt>` artifact within seven days. It contains the
+existing `healing.json` proposal (including replacement file contents) and
+`agent-trace.json` with UTC events, repair status and timings. Attempt zero
+indicates automatic fixes or setup. `agentMs` measures Pi sessions including
+tools, `verificationMs` sums project checks and `durationMs` includes setup.
+Model timings measure observed Pi events, so they include client overhead.
+The trace omits prompts, raw model and tool output, private reasoning and
+patch contents. The diagnosis is a short model-provided explanation.
+
+Configure `logging` in the base branch's [healing configuration](.github/agents/healing.json).
+The default `detailed` level records individual events. Use `summary` for
+session boundaries and aggregate metrics. Set `toolCalls` or `tokenUsage`
+to false to omit those data, or `verification` to false to omit individual
+check events. These settings do not disable checks or change the repair budget.
+
+With `apiErrors` enabled, a reported HTTP 401 or 403 maps to `AUTH_ERROR`,
+429 to `RATE_LIMIT`, 408 or 504 to `TIMEOUT` and other provider failures to
+`API_ERROR`. HTTP codes are recorded only when Pi exposes them. Disabling
+`apiErrors` groups provider failures under `API_ERROR` without the code.
+A successful healing result means the candidate passed local checks. The
+subsequent CI run determines the final `self-healed` status.
