@@ -20,7 +20,7 @@ export function parseEmailRoute(hash: string): string | null {
 
 /** Build a dashboard hash route compatible with MailDev 2.x email links. */
 export function buildEmailRoute(id: string | null): string {
-  if (!id) return 0
+  if (!id) return '#/'
   return `${EMAIL_ROUTE_PREFIX}${encodeURIComponent(id)}`
 }
 
