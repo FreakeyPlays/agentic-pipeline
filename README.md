@@ -24,7 +24,7 @@ commits verified repairs to the PR branch. Set `enabled` to `false` to disable h
 
 With `autoFix` enabled (the default), a lint or formatting failure first triggers
 ESLint or Prettier on eligible PR files. A verified automatic fix uses zero Pi
-attempts. Set `autoFix` to `false` for agent-only runs. The PR report records
+attempts. Set `autoFix` to `false` for agent-only runs. The Self-Healing Report records
 the setting, Pi attempts and model calls. The check duration sums captured
 command times and excludes runner setup.
 
@@ -52,10 +52,15 @@ starting a new repair. A missing or rejected token fails publication.
 ### Inspecting a repair
 
 Open **Heal → Diagnose and verify** in the Actions run for the failing commit.
-Lines beginning with `[healing]` show progress while Pi runs. The PR comment
-links back to that run even after a repair commit starts a second CI run.
-Expand the comment sections for the diagnosis, model and tool activity, modified
-files, verification results and token usage.
+Lines beginning with `[healing]` show progress while Pi runs.
+
+The PR conversation has two separate bot comments. **CI Report** tracks the
+latest checks. **Self-Healing Report** appears when a repair result is published
+and shows the latest repair, its source commit, verified files and timing.
+Expand the sections for local checks, diagnosis, agent activity and token usage.
+The follow-up CI run updates the repair status in place and links to verification.
+The original healing run and its artifacts stay linked. A regular push leaves the
+last repair visible until another repair result replaces it.
 
 Download the `healing-<attempt>` artifact within seven days. It contains the
 `healing.json` repair result (including replacement file contents) and
