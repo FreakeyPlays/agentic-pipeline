@@ -157,7 +157,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: healing-${{ github.run_attempt }}
-          path: healing.json
+          path: |
+            healing.json
+            agent-trace.json
           if-no-files-found: error
           retention-days: 7
 
