@@ -190,8 +190,6 @@ async function heal(report, repo) {
     )
   )
     return finish('needs-human', 'Invalid logging configuration')
-  if (!['propose', 'apply'].includes(healing.mode))
-    return finish('needs-human', 'Expected propose or apply for mode in healing.json')
   if (
     !Number.isInteger(metrics.maxAttempts) ||
     metrics.maxAttempts < 1 ||
@@ -322,5 +320,5 @@ const { HEAD_SHA, BASE_SHA } = env
 if (report.head !== HEAD_SHA || report.base !== BASE_SHA) throw Error('Stale CI report')
 const result = await heal(report, source(checkout, BASE_SHA, HEAD_SHA))
 writeFileSync('healing.json', JSON.stringify(result))
-if (env.GITHUB_OUTPUT && healing.mode === 'apply' && result.state === 'verified')
+if (env.GITHUB_OUTPUT && result.state === 'verified')
   appendFileSync(env.GITHUB_OUTPUT, 'should_commit=true\n')

@@ -27,7 +27,7 @@ async function createCommit(pr, changes, token) {
     throw Error('Commit rejected')
 }
 
-async function apply({ github, context, core }, result, repo, mode) {
+async function apply({ github, context, core }, result, repo) {
   const pr = context.payload.pull_request
   if (
     result.head !== pr.head.sha ||
@@ -37,13 +37,8 @@ async function apply({ github, context, core }, result, repo, mode) {
   )
     throw Error('Mismatched PR')
   if (result.state !== 'verified') return annotate({ github, context, result })
-  if (!Array.isArray(result.changes)) throw Error('Missing proposal')
+  if (!Array.isArray(result.changes)) throw Error('Missing repair changes')
   result.lines = repo.validate(result.changes).lines
-  if (mode === 'propose') {
-    result.state = 'Verified proposal · see healing artifact'
-    return annotate({ github, context, result })
-  }
-  if (mode !== 'apply') throw Error('Invalid healing mode')
   const token = process.env.HEAL_TOKEN
   if (!token) {
     const summary = 'Missing HEAL_TOKEN in the ci-apply environment'
@@ -72,5 +67,5 @@ module.exports = async function publish(args) {
   }
   const healing = require('../agents/healing.json')
   if (healing?.enabled !== true) return
-  return apply(args, result, source('source', pr.base.sha, pr.head.sha), healing.mode)
+  return apply(args, result, source('source', pr.base.sha, pr.head.sha))
 }
