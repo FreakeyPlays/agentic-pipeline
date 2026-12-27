@@ -7,7 +7,7 @@ export function parseEmailRoute(hash: string): string | null {
   }
 
   const encodedId = hash.slice(EMAIL_ROUTE_PREFIX.length)
-  if (!encodedId) {
+  if (!encodedId || encodedId.includes('/')) {
     return null
   }
 
