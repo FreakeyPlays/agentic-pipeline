@@ -1,7 +1,10 @@
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { env } from 'node:process'
+import { fileURLToPath } from 'node:url'
+
+const levels = ['CRITICAL', 'HIGH', 'ERROR', 'MEDIUM', 'WARNING', 'LOW', 'INFO']
 
 function runScan({ version, rulesets, exclude }) {
   const validList = (list) =>
@@ -96,7 +99,6 @@ function summarizeResults(report) {
     throw new Error('Invalid Semgrep report or no files scanned')
   }
 
-  const levels = ['CRITICAL', 'HIGH', 'ERROR', 'MEDIUM', 'WARNING', 'LOW', 'INFO']
   const counts = {}
 
   for (const finding of results) {
@@ -137,6 +139,58 @@ function setOutput(name, value) {
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`)
 }
 
+function writeLocalReport({ summary, metrics }, { version, rulesets, reporting }) {
+  const { localFormat, localJson } = reporting
+  const report = { generatedAt: new Date().toISOString(), version, rulesets, ...metrics }
+  let output = 'Disabled'
+
+  if (localJson) {
+    const directory = new URL('../../coverage/', import.meta.url)
+    const file = new URL('sast-report.json', directory)
+    try {
+      mkdirSync(directory, { recursive: true })
+      writeFileSync(file, JSON.stringify(report, null, 2) + '\n')
+      output = fileURLToPath(file)
+    } catch (error) {
+      output = `Not written (${error.code})`
+    }
+  }
+
+  if (localFormat === 'compact') {
+    console.log(summary)
+    if (localJson) console.log(`JSON report: ${output}`)
+    return
+  }
+
+  const row = (label, value) => label.padEnd(20) + value
+  const section = (title) => title + '\n' + '─'.repeat(36)
+  const seconds = metrics.scanSeconds
+
+  console.log(
+    [
+      section('Semgrep SAST Report'),
+      row('Status', metrics.status === 'partial' ? 'Partial scan' : 'Full scan'),
+      row('Version', version),
+      row('Rulesets', rulesets.join(', ')),
+      row('Files scanned', metrics.files),
+      row('Scan duration', seconds === null ? '—' : seconds.toFixed(2) + ' s'),
+      '',
+      section('Findings'),
+      ...[...levels, 'OTHER']
+        .filter((level) => metrics.severities[level])
+        .map((level) => row(level, metrics.severities[level])),
+      row('Total', metrics.findings),
+      '',
+      section('Scan Issues'),
+      ...Object.entries(metrics.issueTypes).map(([label, count]) => row(label, count)),
+      row('Total', metrics.scanIssues),
+      row('Skipped rules', metrics.skippedRules),
+      '',
+      row('JSON report', output),
+    ].join('\n')
+  )
+}
+
 function writeSummary({ summary, metrics }, artifacts) {
   console.log(summary)
   setOutput('summary', summary)
@@ -160,6 +214,8 @@ try {
   if (
     typeof enabled !== 'boolean' ||
     typeof reporting?.prComment !== 'boolean' ||
+    !['detailed', 'compact'].includes(reporting.localFormat) ||
+    typeof reporting.localJson !== 'boolean' ||
     typeof artifacts?.enabled !== 'boolean' ||
     !Number.isSafeInteger(artifacts.retentionDays) ||
     artifacts.retentionDays < 1 ||
@@ -172,7 +228,9 @@ try {
 
   setOutput('prComment', reporting.prComment)
   const result = enabled ? summarizeResults(runScan(config)) : { summary: 'Disabled' }
-  writeSummary(result, artifacts)
+  const ci = env.CI === 'true' || env.GITHUB_ACTIONS || env.GITHUB_OUTPUT || env.RUNNER_TEMP
+  if (ci || !enabled) writeSummary(result, artifacts)
+  else writeLocalReport(result, config)
 } catch (error) {
   if (error instanceof SyntaxError) console.error('Invalid SAST configuration')
   else if (error.code) console.error('SAST I/O error:', error.code)

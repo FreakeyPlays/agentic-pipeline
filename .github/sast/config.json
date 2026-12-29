@@ -4,7 +4,9 @@
   "rulesets": ["p/default"],
   "exclude": ["node_modules", "dist", "dist-server", "coverage", ".turbo"],
   "reporting": {
-    "prComment": true
+    "prComment": true,
+    "localFormat": "detailed",
+    "localJson": true
   },
   "artifacts": {
     "enabled": true,
