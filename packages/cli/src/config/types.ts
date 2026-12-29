@@ -6,6 +6,7 @@
  */
 
 import type { HideableExtension } from '@maildev/smtp'
+import type { LogFormat } from '../utils/logger.js'
 
 /**
  * SMTP server authentication configuration
@@ -281,6 +282,15 @@ export interface MailDevConfig {
    */
   logMailContents?: boolean
 
+  /**
+   * Log output format: human-readable text, or one JSON object per line
+   * (timestamp, level and message) for log aggregators
+   * CLI: --log-format <format>
+   * Env: MAILDEV_LOG_FORMAT
+   * @default 'text'
+   */
+  logFormat?: LogFormat
+
   // === v3 New Options ===
 
   /**
@@ -337,6 +347,7 @@ export interface CLIOptions {
   verbose?: boolean
   silent?: boolean
   logMailContents?: boolean
+  logFormat?: string
   mcp?: boolean
   config?: string
 }
