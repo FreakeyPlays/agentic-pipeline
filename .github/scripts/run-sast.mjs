@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { env } from 'node:process'
 import { fileURLToPath } from 'node:url'
 
-const levels = ['CRITICAL', 'HIGH', 'ERROR', 'MEDIUM', 'WARNING', 'LOW', 'INFO']
+const levels = ['CRITICAL', 'HIGH', 'ERROR', 'MEDIUM', 'WARNING', 'LOW', 'INFO', 'OTHER']
 
 function runScan({ version, rulesets, exclude }) {
   const validList = (list) =>
@@ -81,17 +81,22 @@ function summarizeIssues(errors) {
     counts[label] = (counts[label] ?? 0) + 1
   }
 
-  return { counts, breakdown: formatCounts([...labels, 'Other'], counts) }
+  return orderedCounts([...labels, 'Other'], counts)
 }
 
-function formatCounts(labels, counts) {
-  return labels
-    .filter((label) => counts[label])
-    .map((label) => `${label} ${counts[label]}`)
+function orderedCounts(labels, counts) {
+  return Object.fromEntries(
+    labels.filter((label) => counts[label]).map((label) => [label, counts[label]])
+  )
+}
+
+function formatCounts(counts) {
+  return Object.entries(counts)
+    .map(([label, total]) => `${label} ${total}`)
     .join(', ')
 }
 
-function summarizeResults(report) {
+function summarizeResults(report, { version, rulesets }) {
   const { results, errors, paths, skipped_rules: skipped = [] } = report ?? {}
   const files = paths?.scanned
 
@@ -107,25 +112,28 @@ function summarizeResults(report) {
     counts[level] = (counts[level] ?? 0) + 1
   }
 
-  const breakdown = formatCounts([...levels, 'OTHER'], counts)
-  const issues = summarizeIssues(errors)
   const seconds = report.time?.profiling_times?.total_time
   const metrics = {
+    generatedAt: new Date().toISOString(),
+    version,
+    // Use the same safe rule labels in local reports, PR comments and artifacts.
+    rulesets: rulesets.map((rule) => (/^p\/[\w.-]+$/.test(rule) ? rule : 'custom')),
     status: errors.length || skipped.length ? 'partial' : 'full',
     files: files.length,
     findings: results.length,
-    severities: counts,
+    severities: orderedCounts(levels, counts),
     scanIssues: errors.length,
-    issueTypes: issues.counts,
+    issueTypes: summarizeIssues(errors),
     skippedRules: skipped.length,
     scanSeconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : null,
   }
 
+  const breakdown = formatCounts(metrics.severities)
   const summary = [
     metrics.status === 'partial' ? 'Partial scan' : 'Full scan',
     `Files ${files.length}`,
     `Findings ${results.length}` + (breakdown ? ` (${breakdown})` : ''),
-    errors.length && `Scan issues ${errors.length} (${issues.breakdown})`,
+    errors.length && `Scan issues ${errors.length} (${formatCounts(metrics.issueTypes)})`,
     skipped.length && `Skipped rules ${skipped.length}`,
     metrics.scanSeconds !== null && `Scan ${metrics.scanSeconds.toFixed(2)} s`,
   ]
@@ -139,9 +147,7 @@ function setOutput(name, value) {
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`)
 }
 
-function writeLocalReport({ summary, metrics }, { version, rulesets, reporting }) {
-  const { localFormat, localJson } = reporting
-  const report = { generatedAt: new Date().toISOString(), version, rulesets, ...metrics }
+function writeLocalReport({ summary, metrics }, { localFormat, localJson }) {
   let output = 'Disabled'
 
   if (localJson) {
@@ -149,7 +155,7 @@ function writeLocalReport({ summary, metrics }, { version, rulesets, reporting }
     const file = new URL('sast-report.json', directory)
     try {
       mkdirSync(directory, { recursive: true })
-      writeFileSync(file, JSON.stringify(report, null, 2) + '\n')
+      writeFileSync(file, JSON.stringify(metrics, null, 2) + '\n')
       output = fileURLToPath(file)
     } catch (error) {
       output = `Not written (${error.code})`
@@ -170,15 +176,13 @@ function writeLocalReport({ summary, metrics }, { version, rulesets, reporting }
     [
       section('Semgrep SAST Report'),
       row('Status', metrics.status === 'partial' ? 'Partial scan' : 'Full scan'),
-      row('Version', version),
-      row('Rulesets', rulesets.join(', ')),
+      row('Version', metrics.version),
+      row('Rulesets', metrics.rulesets.join(', ')),
       row('Files scanned', metrics.files),
       row('Scan duration', seconds === null ? '—' : seconds.toFixed(2) + ' s'),
       '',
       section('Findings'),
-      ...[...levels, 'OTHER']
-        .filter((level) => metrics.severities[level])
-        .map((level) => row(level, metrics.severities[level])),
+      ...Object.entries(metrics.severities).map(([label, count]) => row(label, count)),
       row('Total', metrics.findings),
       '',
       section('Scan Issues'),
@@ -195,42 +199,42 @@ function writeSummary({ summary, metrics }, artifacts) {
   console.log(summary)
   setOutput('summary', summary)
 
-  if (!metrics || !artifacts.enabled || !env.RUNNER_TEMP) return
+  if (!metrics) return
+
+  setOutput('metrics', JSON.stringify(metrics))
+  if (!artifacts.enabled) return
+  if (!env.RUNNER_TEMP) return setOutput('artifactReady', false)
 
   try {
     const path = join(env.RUNNER_TEMP, 'sast-report.json')
     writeFileSync(path, JSON.stringify(metrics, null, 2) + '\n')
   } catch {
+    setOutput('artifactReady', false)
     console.warn('SAST artifact unavailable')
     return
   }
-  setOutput('retentionDays', artifacts.retentionDays)
   setOutput('artifactReady', true)
 }
 
 try {
   const config = JSON.parse(readFileSync(new URL('../sast/config.json', import.meta.url), 'utf8'))
-  const { enabled, reporting, artifacts, healing } = config ?? {}
+  const { enabled, reporting, artifacts } = config ?? {}
+  if (typeof reporting?.prComment !== 'boolean') throw new Error('Invalid SAST configuration')
+  setOutput('prComment', reporting.prComment)
+
   if (
     typeof enabled !== 'boolean' ||
-    typeof reporting?.prComment !== 'boolean' ||
     !['detailed', 'compact'].includes(reporting.localFormat) ||
     typeof reporting.localJson !== 'boolean' ||
-    typeof artifacts?.enabled !== 'boolean' ||
-    !Number.isSafeInteger(artifacts.retentionDays) ||
-    artifacts.retentionDays < 1 ||
-    artifacts.retentionDays > 90 ||
-    typeof healing?.enabled !== 'boolean'
+    typeof artifacts?.enabled !== 'boolean'
   ) {
     throw new Error('Invalid SAST configuration')
   }
-  if (healing.enabled) throw new Error('SAST healing is not supported yet')
 
-  setOutput('prComment', reporting.prComment)
-  const result = enabled ? summarizeResults(runScan(config)) : { summary: 'Disabled' }
+  const result = enabled ? summarizeResults(runScan(config), config) : { summary: 'Disabled' }
   const ci = env.CI === 'true' || env.GITHUB_ACTIONS || env.GITHUB_OUTPUT || env.RUNNER_TEMP
   if (ci || !enabled) writeSummary(result, artifacts)
-  else writeLocalReport(result, config)
+  else writeLocalReport(result, reporting)
 } catch (error) {
   if (error instanceof SyntaxError) console.error('Invalid SAST configuration')
   else if (error.code) console.error('SAST I/O error:', error.code)

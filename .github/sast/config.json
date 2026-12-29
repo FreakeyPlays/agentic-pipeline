@@ -9,10 +9,6 @@
     "localJson": true
   },
   "artifacts": {
-    "enabled": true,
-    "retentionDays": 7
-  },
-  "healing": {
-    "enabled": false
+    "enabled": true
   }
 }

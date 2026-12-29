@@ -58,8 +58,8 @@ module.exports = async function report({ github, context, status, core }) {
   const { repo, runId } = context
   const pr = context.payload.pull_request
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${runId}`
-  // Advisory SAST must stay out of the repair decision even if the scanner fails.
-  const { sast, ...steps } = JSON.parse(env.CI_STEPS)
+  // Neither the scan nor its upload may affect the repair decision.
+  const { sast, sastArtifact, ...steps } = JSON.parse(env.CI_STEPS)
   const result = render(steps, status, pr.head.sha, url)
   const internal = pr.head.repo?.full_name === pr.base.repo.full_name && pr.user.type !== 'Bot'
   const repairs = repairHistory('.', pr.head.sha)
@@ -96,12 +96,10 @@ module.exports = async function report({ github, context, status, core }) {
   core.setOutput('decision', data.decision)
   if (pr.head.repo?.full_name !== pr.base.repo.full_name) return
   return publish(github, context, data.decision, async (upsert, find) => {
-    const ms = sast?.outputs?.durationMs
-    const summary = sast?.outcome === 'success' && sast.outputs?.summary
-    const detail = summary ? literal(summary) : 'Scan unavailable · see workflow run'
-    const elapsed = ms ? duration(Number(ms)) : '—'
-    const line = `\n\n**SAST · Semgrep** · ${detail} · Step ${elapsed}`
-    if (result.body.length + line.length <= commentLimit) result.body += line
+    const details = renderSast(sast, sastArtifact, url)
+    if (details && result.body.length + details.length + 2 <= commentLimit) {
+      result.body += '\n\n' + details
+    }
     await upsert(ciMarker, result.body)
     if (!parent) return
 
@@ -183,13 +181,62 @@ function table(columns, rows) {
   return body
 }
 
-function section(title, columns, rows) {
+function section(title, columns, rows, footer = '') {
   if (!rows.length) return ''
-  return `<details>\n<summary>${title}</summary>\n\n${table(columns, rows)}\n\n</details>`
+  return `<details>\n<summary>${title}</summary>\n\n${table(columns, rows)}${footer}\n\n</details>`
 }
 
 const duration = (ms) => (ms == null ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s')
 const count = (n) => (n == null ? '—' : n.toLocaleString('en-US'))
+
+function renderSast(scan, upload, runUrl) {
+  const outputs = scan?.outputs ?? {}
+  if (outputs.prComment === 'false') return ''
+
+  const ms = Number(outputs.durationMs)
+  const elapsed = Number.isFinite(ms) && ms >= 0 ? duration(ms) : '—'
+  const summary = scan?.outcome === 'success' && outputs.summary
+  const fallback = summary ? literal(summary) : 'Scan unavailable · see workflow run'
+  const line = `**SAST · Semgrep** · ${fallback} · Step ${elapsed}`
+  if (!summary || !outputs.metrics) return line
+
+  try {
+    const metrics = JSON.parse(outputs.metrics)
+    if (!['full', 'partial'].includes(metrics.status)) return line
+    const status = metrics.status === 'partial' ? '⚠️ Partial scan' : 'Full scan'
+    const title = `SAST · Semgrep · ${status} · Findings ${literal(metrics.findings)}`
+    const breakdown = (counts) =>
+      Object.entries(counts)
+        .map(([label, total]) => `${label} ${total}`)
+        .join(', ') || '—'
+
+    const rows = [
+      ['Semgrep version', metrics.version],
+      ['Rulesets', metrics.rulesets.join(', ')],
+      ['Files scanned', metrics.files],
+      ['Findings', metrics.findings],
+      ['By severity', breakdown(metrics.severities)],
+      ['Scan issues', metrics.scanIssues],
+      ['Issue types', breakdown(metrics.issueTypes)],
+      ['Skipped rules', metrics.skippedRules],
+      ['Scan duration', metrics.scanSeconds == null ? '—' : metrics.scanSeconds.toFixed(2) + ' s'],
+      ['Step duration', elapsed],
+    ]
+
+    const id = upload?.outputs?.['artifact-id']
+    let footer = ''
+    if (upload?.outcome === 'success' && /^\d+$/.test(id)) {
+      footer = `\n\n[Download SAST report](${runUrl}/artifacts/${id})`
+    } else if (upload?.outcome === 'failure') {
+      footer = '\n\nSAST report upload failed · see workflow run'
+    } else if (outputs.artifactReady === 'false') {
+      footer = '\n\nSAST report could not be written · see workflow run'
+    }
+    return section(title, ['Metric', 'Value'], rows, footer)
+  } catch {
+    return line
+  }
+}
 
 function healingReport(r, context) {
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
