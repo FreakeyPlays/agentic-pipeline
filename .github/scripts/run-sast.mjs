@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { env } from 'node:process'
 
 function runScan({ version, rulesets, exclude }) {
@@ -77,7 +78,11 @@ function summarizeIssues(errors) {
     counts[label] = (counts[label] ?? 0) + 1
   }
 
-  return [...labels, 'Other']
+  return { counts, breakdown: formatCounts([...labels, 'Other'], counts) }
+}
+
+function formatCounts(labels, counts) {
+  return labels
     .filter((label) => counts[label])
     .map((label) => `${label} ${counts[label]}`)
     .join(', ')
@@ -100,37 +105,74 @@ function summarizeResults(report) {
     counts[level] = (counts[level] ?? 0) + 1
   }
 
-  const breakdown = [...levels, 'OTHER']
-    .filter((level) => counts[level])
-    .map((level) => `${level} ${counts[level]}`)
-    .join(', ')
-
+  const breakdown = formatCounts([...levels, 'OTHER'], counts)
+  const issues = summarizeIssues(errors)
   const seconds = report.time?.profiling_times?.total_time
+  const metrics = {
+    status: errors.length || skipped.length ? 'partial' : 'full',
+    files: files.length,
+    findings: results.length,
+    severities: counts,
+    scanIssues: errors.length,
+    issueTypes: issues.counts,
+    skippedRules: skipped.length,
+    scanSeconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : null,
+  }
 
-  return [
-    errors.length || skipped.length ? 'Partial scan' : 'Full scan',
+  const summary = [
+    metrics.status === 'partial' ? 'Partial scan' : 'Full scan',
     `Files ${files.length}`,
     `Findings ${results.length}` + (breakdown ? ` (${breakdown})` : ''),
-    errors.length && `Scan issues ${errors.length} (${summarizeIssues(errors)})`,
+    errors.length && `Scan issues ${errors.length} (${issues.breakdown})`,
     skipped.length && `Skipped rules ${skipped.length}`,
-    Number.isFinite(seconds) && seconds >= 0 && `Scan ${seconds.toFixed(2)} s`,
+    metrics.scanSeconds !== null && `Scan ${metrics.scanSeconds.toFixed(2)} s`,
   ]
     .filter(Boolean)
     .join(' · ')
+
+  return { summary, metrics }
 }
 
-function writeSummary(summary) {
-  console.log(summary)
+function setOutput(name, value) {
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`)
+}
 
-  if (env.GITHUB_OUTPUT) {
-    appendFileSync(env.GITHUB_OUTPUT, `summary=${summary}\n`)
+function writeSummary({ summary, metrics }, artifacts) {
+  console.log(summary)
+  setOutput('summary', summary)
+
+  if (!metrics || !artifacts.enabled || !env.RUNNER_TEMP) return
+
+  try {
+    const path = join(env.RUNNER_TEMP, 'sast-report.json')
+    writeFileSync(path, JSON.stringify(metrics, null, 2) + '\n')
+  } catch {
+    console.warn('SAST artifact unavailable')
+    return
   }
+  setOutput('retentionDays', artifacts.retentionDays)
+  setOutput('artifactReady', true)
 }
 
 try {
   const config = JSON.parse(readFileSync(new URL('../sast/config.json', import.meta.url), 'utf8'))
-  if (typeof config?.enabled !== 'boolean') throw new Error('Invalid SAST configuration')
-  writeSummary(config.enabled ? summarizeResults(runScan(config)) : 'Disabled')
+  const { enabled, reporting, artifacts, healing } = config ?? {}
+  if (
+    typeof enabled !== 'boolean' ||
+    typeof reporting?.prComment !== 'boolean' ||
+    typeof artifacts?.enabled !== 'boolean' ||
+    !Number.isSafeInteger(artifacts.retentionDays) ||
+    artifacts.retentionDays < 1 ||
+    artifacts.retentionDays > 90 ||
+    typeof healing?.enabled !== 'boolean'
+  ) {
+    throw new Error('Invalid SAST configuration')
+  }
+  if (healing.enabled) throw new Error('SAST healing is not supported yet')
+
+  setOutput('prComment', reporting.prComment)
+  const result = enabled ? summarizeResults(runScan(config)) : { summary: 'Disabled' }
+  writeSummary(result, artifacts)
 } catch (error) {
   if (error instanceof SyntaxError) console.error('Invalid SAST configuration')
   else if (error.code) console.error('SAST I/O error:', error.code)

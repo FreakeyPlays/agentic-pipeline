@@ -2,5 +2,15 @@
   "enabled": true,
   "version": "1.189.0",
   "rulesets": ["p/default"],
-  "exclude": ["node_modules", "dist", "dist-server", "coverage", ".turbo"]
+  "exclude": ["node_modules", "dist", "dist-server", "coverage", ".turbo"],
+  "reporting": {
+    "prComment": true
+  },
+  "artifacts": {
+    "enabled": true,
+    "retentionDays": 7
+  },
+  "healing": {
+    "enabled": false
+  }
 }
