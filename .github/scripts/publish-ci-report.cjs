@@ -2,6 +2,7 @@ const { escapeHtml, readLog, failedOutput, formatLog } = require('./format-ci-lo
 const { env } = require('node:process')
 const { writeFileSync } = require('node:fs')
 const { decide, repairHistory, maxAttempts } = require('./repair-policy.cjs')
+const commentLimit = 65000
 const ciMarker = '<!-- ci-pipeline-report -->'
 const healingMarker = '<!-- ci-self-healing-report -->'
 const sourceMarker = (sha) => `<!-- repair-source:${sha} -->`
@@ -57,7 +58,9 @@ module.exports = async function report({ github, context, status, core }) {
   const { repo, runId } = context
   const pr = context.payload.pull_request
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${runId}`
-  const result = render(JSON.parse(env.CI_STEPS), status, pr.head.sha, url)
+  // Advisory SAST must stay out of the repair decision even if the scanner fails.
+  const { sast, ...steps } = JSON.parse(env.CI_STEPS)
+  const result = render(steps, status, pr.head.sha, url)
   const internal = pr.head.repo?.full_name === pr.base.repo.full_name && pr.user.type !== 'Bot'
   const repairs = repairHistory('.', pr.head.sha)
   const parent = repairs[0]
@@ -93,6 +96,12 @@ module.exports = async function report({ github, context, status, core }) {
   core.setOutput('decision', data.decision)
   if (pr.head.repo?.full_name !== pr.base.repo.full_name) return
   return publish(github, context, data.decision, async (upsert, find) => {
+    const ms = sast?.outputs?.durationMs
+    const summary = sast?.outcome === 'success' && sast.outputs?.summary
+    const detail = summary ? literal(summary) : 'Scan unavailable · see workflow run'
+    const elapsed = ms ? duration(Number(ms)) : '—'
+    const line = `\n\n**SAST · Semgrep** · ${detail} · Step ${elapsed}`
+    if (result.body.length + line.length <= commentLimit) result.body += line
     await upsert(ciMarker, result.body)
     if (!parent) return
 
@@ -126,7 +135,7 @@ async function publish(github, context, state, writeReports) {
   if (current.head.sha !== pr.head.sha || current.state !== 'open') return false
   await updateLabels(issues, issue, current, state)
   async function upsert(marker, body) {
-    if (body.length > 65000) throw Error('Report exceeds comment budget')
+    if (body.length > commentLimit) throw Error('Report exceeds comment budget')
     const existing = find(marker)
     if (existing?.body === body) return
     if (existing) await issues.updateComment({ ...repo, comment_id: existing.id, body })

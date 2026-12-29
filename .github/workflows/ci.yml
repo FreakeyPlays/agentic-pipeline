@@ -75,6 +75,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm test
 
+      - name: Run Semgrep full scan
+        id: sast
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 3
+        run: node .github/scripts/run-sast.mjs
+
       - id: report
         name: Update PR report
         if: ${{ !cancelled() }}
