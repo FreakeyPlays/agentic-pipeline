@@ -46,6 +46,43 @@ function runScan({ version, rulesets, exclude }) {
   }
 }
 
+function summarizeIssues(errors) {
+  const categories = {
+    'Partial parsing': ['PartialParsing'],
+    Parsing: ['Syntax error', 'Other syntax error', 'Lexical error', 'AST builder error'],
+    Timeout: ['Timeout', 'Fixpoint timeout', 'Timeout during interfile analysis'],
+    Memory: ['Out of memory', 'OOM during interfile analysis', 'Stack overflow'],
+    Rules: [
+      'Rule parse error',
+      'Pattern parse error',
+      'PatternParseError',
+      'InvalidRuleSchemaError',
+      'Incompatible rule',
+      'IncompatibleRule',
+      'Invalid YAML',
+    ],
+    Language: ['UnknownLanguageError', 'Missing plugin'],
+    Dependencies: ['DependencyResolutionError'],
+    Matching: ['Internal matching error', 'Too many matches'],
+    Warning: ['SemgrepWarning'],
+    Engine: ['SemgrepError', 'Fatal error'],
+  }
+  const counts = {}
+  const labels = Object.keys(categories)
+
+  for (const error of errors) {
+    // Semgrep can include source locations after the type tag. Only emit fixed labels.
+    const type = Array.isArray(error?.type) ? error.type[0] : error?.type
+    const label = labels.find((key) => categories[key].includes(type)) ?? 'Other'
+    counts[label] = (counts[label] ?? 0) + 1
+  }
+
+  return [...labels, 'Other']
+    .filter((label) => counts[label])
+    .map((label) => `${label} ${counts[label]}`)
+    .join(', ')
+}
+
 function summarizeResults(report) {
   const { results, errors, paths, skipped_rules: skipped = [] } = report ?? {}
   const files = paths?.scanned
@@ -74,7 +111,7 @@ function summarizeResults(report) {
     errors.length || skipped.length ? 'Partial scan' : 'Full scan',
     `Files ${files.length}`,
     `Findings ${results.length}` + (breakdown ? ` (${breakdown})` : ''),
-    errors.length && `Scan issues ${errors.length}`,
+    errors.length && `Scan issues ${errors.length} (${summarizeIssues(errors)})`,
     skipped.length && `Skipped rules ${skipped.length}`,
     Number.isFinite(seconds) && seconds >= 0 && `Scan ${seconds.toFixed(2)} s`,
   ]
