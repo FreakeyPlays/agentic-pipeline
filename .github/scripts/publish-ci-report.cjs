@@ -22,6 +22,11 @@ const names = {
   test: 'Run tests',
 }
 
+function checkTitle(status, name, durationMs) {
+  const elapsed = durationMs == null ? '—' : (durationMs / 1000).toFixed(1) + 's'
+  return `${status} · <strong>${escapeHtml(name)}</strong> · ${elapsed}`
+}
+
 function render(steps, status, sha, url) {
   const sections = []
   const checks = []
@@ -30,7 +35,6 @@ function render(steps, status, sha, url) {
     if (!Object.hasOwn(names, id) && outcome !== 'failure') continue
     const name = names[id] || id
     const durationMs = outputs.durationMs ? Number(outputs.durationMs) : null
-    const elapsed = durationMs == null ? '—' : (durationMs / 1000).toFixed(1) + 's'
     const failed = outcome === 'failure'
     const raw = outcome === 'skipped' ? '' : readLog(outputs.log)
     const log = failed ? failedOutput(raw) : raw
@@ -42,7 +46,7 @@ function render(steps, status, sha, url) {
       log: failed ? log.slice(-6000) : undefined,
     })
     sections.push(`<details>
-<summary>${labels[outcome]} · <strong>${escapeHtml(name)}</strong> · ${elapsed}</summary>
+<summary>${checkTitle(labels[outcome], name, durationMs)}</summary>
 <pre><code>${formatLog(log, failed)}</code></pre>
 </details>`)
   }
@@ -193,18 +197,20 @@ function renderSast(scan, upload, runUrl) {
   const outputs = scan?.outputs ?? {}
   if (outputs.prComment === 'false') return ''
 
-  const ms = Number(outputs.durationMs)
-  const elapsed = Number.isFinite(ms) && ms >= 0 ? duration(ms) : '—'
+  const ms = outputs.durationMs ? Number(outputs.durationMs) : null
+  const durationMs = Number.isFinite(ms) && ms >= 0 ? ms : null
+  const title = (status) => checkTitle(status, 'SAST (Semgrep)', durationMs)
   const summary = scan?.outcome === 'success' && outputs.summary
-  const fallback = summary ? literal(summary) : 'Scan unavailable · see workflow run'
-  const line = `**SAST · Semgrep** · ${fallback} · Step ${elapsed}`
-  if (!summary || !outputs.metrics) return line
+  if (summary === 'Disabled') return title('⏭️ Disabled')
+  if (!summary) return `${title('⚠️ Scan unavailable')} · see workflow run`
+
+  const line = `${title('⚠️ Summary only')}\n\n${literal(summary)}`
+  if (!outputs.metrics) return line
 
   try {
     const metrics = JSON.parse(outputs.metrics)
     if (!['full', 'partial'].includes(metrics.status)) return line
-    const status = metrics.status === 'partial' ? '⚠️ Partial scan' : 'Full scan'
-    const title = `SAST · Semgrep · ${status} · Findings ${literal(metrics.findings)}`
+    const status = metrics.status === 'partial' ? '⚠️ Partial scan' : '✅ Full scan'
     const breakdown = (counts) =>
       Object.entries(counts)
         .map(([label, total]) => `${label} ${total}`)
@@ -220,7 +226,7 @@ function renderSast(scan, upload, runUrl) {
       ['Issue types', breakdown(metrics.issueTypes)],
       ['Skipped rules', metrics.skippedRules],
       ['Scan duration', metrics.scanSeconds == null ? '—' : metrics.scanSeconds.toFixed(2) + ' s'],
-      ['Step duration', elapsed],
+      ['Step duration', duration(durationMs)],
     ]
 
     const id = upload?.outputs?.['artifact-id']
@@ -232,7 +238,7 @@ function renderSast(scan, upload, runUrl) {
     } else if (outputs.artifactReady === 'false') {
       footer = '\n\nSAST report could not be written · see workflow run'
     }
-    return section(title, ['Metric', 'Value'], rows, footer)
+    return section(title(status), ['Metric', 'Value'], rows, footer)
   } catch {
     return line
   }
