@@ -75,6 +75,24 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm test
 
+      - name: Run Semgrep full scan
+        id: sast
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 3
+        run: node .github/scripts/run-sast.mjs
+
+      - name: Save SAST report
+        id: sastArtifact
+        if: ${{ !cancelled() && steps.sast.outcome == 'success' && steps.sast.outputs.artifactReady == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sast-report.json
+          retention-days: 7
+          if-no-files-found: error
+
       - id: report
         name: Update PR report
         if: ${{ !cancelled() }}

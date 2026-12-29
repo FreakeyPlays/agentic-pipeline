@@ -2,6 +2,7 @@ const { escapeHtml, readLog, failedOutput, formatLog } = require('./format-ci-lo
 const { env } = require('node:process')
 const { writeFileSync } = require('node:fs')
 const { decide, repairHistory, maxAttempts } = require('./repair-policy.cjs')
+const commentLimit = 65000
 const ciMarker = '<!-- ci-pipeline-report -->'
 const healingMarker = '<!-- ci-self-healing-report -->'
 const sourceMarker = (sha) => `<!-- repair-source:${sha} -->`
@@ -21,6 +22,11 @@ const names = {
   test: 'Run tests',
 }
 
+function checkTitle(status, name, durationMs) {
+  const elapsed = durationMs == null ? '—' : (durationMs / 1000).toFixed(1) + 's'
+  return `${status} · <strong>${escapeHtml(name)}</strong> · ${elapsed}`
+}
+
 function render(steps, status, sha, url) {
   const sections = []
   const checks = []
@@ -29,7 +35,6 @@ function render(steps, status, sha, url) {
     if (!Object.hasOwn(names, id) && outcome !== 'failure') continue
     const name = names[id] || id
     const durationMs = outputs.durationMs ? Number(outputs.durationMs) : null
-    const elapsed = durationMs == null ? '—' : (durationMs / 1000).toFixed(1) + 's'
     const failed = outcome === 'failure'
     const raw = outcome === 'skipped' ? '' : readLog(outputs.log)
     const log = failed ? failedOutput(raw) : raw
@@ -41,7 +46,7 @@ function render(steps, status, sha, url) {
       log: failed ? log.slice(-6000) : undefined,
     })
     sections.push(`<details>
-<summary>${labels[outcome]} · <strong>${escapeHtml(name)}</strong> · ${elapsed}</summary>
+<summary>${checkTitle(labels[outcome], name, durationMs)}</summary>
 <pre><code>${formatLog(log, failed)}</code></pre>
 </details>`)
   }
@@ -57,7 +62,9 @@ module.exports = async function report({ github, context, status, core }) {
   const { repo, runId } = context
   const pr = context.payload.pull_request
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${runId}`
-  const result = render(JSON.parse(env.CI_STEPS), status, pr.head.sha, url)
+  // Neither the scan nor its upload may affect the repair decision.
+  const { sast, sastArtifact, ...steps } = JSON.parse(env.CI_STEPS)
+  const result = render(steps, status, pr.head.sha, url)
   const internal = pr.head.repo?.full_name === pr.base.repo.full_name && pr.user.type !== 'Bot'
   const repairs = repairHistory('.', pr.head.sha)
   const parent = repairs[0]
@@ -93,6 +100,10 @@ module.exports = async function report({ github, context, status, core }) {
   core.setOutput('decision', data.decision)
   if (pr.head.repo?.full_name !== pr.base.repo.full_name) return
   return publish(github, context, data.decision, async (upsert, find) => {
+    const details = renderSast(sast, sastArtifact, url)
+    if (details && result.body.length + details.length + 2 <= commentLimit) {
+      result.body += '\n\n' + details
+    }
     await upsert(ciMarker, result.body)
     if (!parent) return
 
@@ -126,7 +137,7 @@ async function publish(github, context, state, writeReports) {
   if (current.head.sha !== pr.head.sha || current.state !== 'open') return false
   await updateLabels(issues, issue, current, state)
   async function upsert(marker, body) {
-    if (body.length > 65000) throw Error('Report exceeds comment budget')
+    if (body.length > commentLimit) throw Error('Report exceeds comment budget')
     const existing = find(marker)
     if (existing?.body === body) return
     if (existing) await issues.updateComment({ ...repo, comment_id: existing.id, body })
@@ -174,13 +185,64 @@ function table(columns, rows) {
   return body
 }
 
-function section(title, columns, rows) {
+function section(title, columns, rows, footer = '') {
   if (!rows.length) return ''
-  return `<details>\n<summary>${title}</summary>\n\n${table(columns, rows)}\n\n</details>`
+  return `<details>\n<summary>${title}</summary>\n\n${table(columns, rows)}${footer}\n\n</details>`
 }
 
 const duration = (ms) => (ms == null ? '—' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s')
 const count = (n) => (n == null ? '—' : n.toLocaleString('en-US'))
+
+function renderSast(scan, upload, runUrl) {
+  const outputs = scan?.outputs ?? {}
+  if (outputs.prComment === 'false') return ''
+
+  const ms = outputs.durationMs ? Number(outputs.durationMs) : null
+  const durationMs = Number.isFinite(ms) && ms >= 0 ? ms : null
+  const title = (status) => checkTitle(status, 'SAST (Semgrep)', durationMs)
+  const summary = scan?.outcome === 'success' && outputs.summary
+  if (summary === 'Disabled') return title('⏭️ Disabled')
+  if (!summary) return `${title('⚠️ Scan unavailable')} · see workflow run`
+
+  const line = `${title('⚠️ Summary only')}\n\n${literal(summary)}`
+  if (!outputs.metrics) return line
+
+  try {
+    const metrics = JSON.parse(outputs.metrics)
+    if (!['full', 'partial'].includes(metrics.status)) return line
+    const status = metrics.status === 'partial' ? '⚠️ Partial scan' : '✅ Full scan'
+    const breakdown = (counts) =>
+      Object.entries(counts)
+        .map(([label, total]) => `${label} ${total}`)
+        .join(', ') || '—'
+
+    const rows = [
+      ['Semgrep version', metrics.version],
+      ['Rulesets', metrics.rulesets.join(', ')],
+      ['Files scanned', metrics.files],
+      ['Findings', metrics.findings],
+      ['By severity', breakdown(metrics.severities)],
+      ['Scan issues', metrics.scanIssues],
+      ['Issue types', breakdown(metrics.issueTypes)],
+      ['Skipped rules', metrics.skippedRules],
+      ['Scan duration', metrics.scanSeconds == null ? '—' : metrics.scanSeconds.toFixed(2) + ' s'],
+      ['Step duration', duration(durationMs)],
+    ]
+
+    const id = upload?.outputs?.['artifact-id']
+    let footer = ''
+    if (upload?.outcome === 'success' && /^\d+$/.test(id)) {
+      footer = `\n\n[Download SAST report](${runUrl}/artifacts/${id})`
+    } else if (upload?.outcome === 'failure') {
+      footer = '\n\nSAST report upload failed · see workflow run'
+    } else if (outputs.artifactReady === 'false') {
+      footer = '\n\nSAST report could not be written · see workflow run'
+    }
+    return section(title(status), ['Metric', 'Value'], rows, footer)
+  } catch {
+    return line
+  }
+}
 
 function healingReport(r, context) {
   const url = `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
