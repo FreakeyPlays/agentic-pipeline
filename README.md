@@ -15,6 +15,9 @@ Additionally we defined a folder structure. GitHub Workflows already have a pref
 > [!NOTE]
 > We decided to use `pnpm audit` for now instead of OSV Scanner sicne we only use npm packages and no other environments.
 
+We use trunk-based development and extend this one pipeline instead of adding separate ones.
+See [Development approach](docs/development-approach.md).
+
 ## Automatic repairs
 
 The [healing configuration](.github/healing.json) on the PR base commit
